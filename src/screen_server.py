@@ -11,7 +11,8 @@
 # (2-5s wandering latency); more aggressive fragmentation also makes it
 # WORSE, not better.
 import argparse
-import http.server, socketserver, subprocess, os, signal
+from pathlib import Path
+from stream_session import add_stream_options, serve_stream
 
 ap = argparse.ArgumentParser(description="Screen+audio -> live fMP4 HTTP stream")
 ap.add_argument("monitor")
@@ -29,53 +30,39 @@ ap.add_argument("--quality", default="very_high",
 ap.add_argument("--keyint", default="1", help="keyframe interval seconds")
 ap.add_argument("--fm", default="cfr", choices=["cfr", "vfr", "content"],
                 help="frame rate mode (default cfr)")
-ap.add_argument("--frag-ms", default="500", help="MP4 fragment duration ms")
+ap.add_argument("--frag-ms", type=float, default=500, help="MP4 fragment duration ms")
 ap.add_argument("--tune", default="performance", choices=["performance", "quality"])
+ap.add_argument("--cr", default="limited", choices=["limited", "full"],
+                help="colour range (limited = 16-235, full = 0-255)")
+ap.add_argument("--web", action="store_true",
+                help="also serve the low-latency web player page")
+add_stream_options(ap)
 args = ap.parse_args()
 
-BITRATE = args.bitrate_flag or args.bitrate or "6000"
-QVAL = BITRATE if args.bm == "cbr" else args.quality
-FRAG_US = int(float(args.frag_ms) * 1000)
+bitrate = args.bitrate_flag or args.bitrate or "16000"
+quality = bitrate if args.bm == "cbr" else args.quality
+fragment_us = str(int(args.frag_ms * 1000))
+if args.web:
+    # One fragment per frame, cut by time so each holds audio AND video:
+    # one-track-per-fragment (frag_every_frame) makes Chromium's player
+    # advance its buffer only once per second when audio is present.
+    fragment_us = str(int(1_000_000 / float(args.fps)))
 
-CMD = (f'gpu-screen-recorder -w {args.monitor} -f {args.fps} -a {args.audio} '
-       f'-k h264 -ac aac -keyint {args.keyint} -bm {args.bm} -q {QVAL} '
-       f'-fm {args.fm} -tune {args.tune} -c matroska -o /dev/stdout 2>/dev/null '
-       f'| ffmpeg -hide_banner -loglevel fatal -fflags nobuffer -flags low_delay '
-       f'-i pipe: -c copy -f mp4 '
-       f'-movflags frag_keyframe+empty_moov+default_base_moof '
-       f'-frag_duration {FRAG_US} '
-       f'-flush_packets 1 pipe: 2>/dev/null')
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_HEAD(self):
-        self.send_response(200)
-        self.send_header('Content-Type', 'video/mp4')
-        self.end_headers()
-
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('Content-Type', 'video/mp4')
-        self.end_headers()
-        p = subprocess.Popen(CMD, shell=True, stdout=subprocess.PIPE, preexec_fn=os.setsid)
-        try:
-            while True:
-                d = p.stdout.read(16384)
-                if not d:
-                    break
-                self.wfile.write(d)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-            except Exception:
-                pass
-
-    def log_message(self, *a):
-        pass
-
-
-socketserver.ThreadingTCPServer.allow_reuse_address = True
-with socketserver.ThreadingTCPServer(('0.0.0.0', args.port), Handler) as srv:
-    srv.serve_forever()
+capture = [
+    "gpu-screen-recorder", "-w", args.monitor, "-f", args.fps, "-a", args.audio,
+    "-k", "h264", "-ac", "aac", "-keyint", args.keyint, "-bm", args.bm,
+    "-q", quality, "-fm", args.fm, "-tune", args.tune, "-cr", args.cr, "-c", "matroska",
+    # gpu-screen-recorder writes matroska in ~0.23 s clusters by default; the
+    # web player needs a steady per-frame flow, so close a cluster per frame.
+    *(["-ffmpeg-opts", "cluster_time_limit=0"] if args.web else []),
+    "-o", "/dev/stdout",
+]
+remux = [
+    "ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
+    "-flags", "low_delay", "-i", "pipe:", "-c", "copy", "-f", "mp4",
+    "-movflags", ("frag_custom" if args.web else "frag_keyframe")
+    + "+empty_moov+default_base_moof",
+    "-frag_duration", fragment_us, "-flush_packets", "1", "pipe:",
+]
+page = Path(__file__).with_name("web_player.html").read_bytes() if args.web else None
+serve_stream(args, "screen", [capture, remux], page)

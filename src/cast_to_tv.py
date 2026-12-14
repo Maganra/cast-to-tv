@@ -7,20 +7,28 @@ or MP3 for audio-only) -> a tiny HTTP server -> catt cast --stream-type live.
 
 The Advanced tab exposes the encoder/stream knobs; defaults are the measured
 lowest-stable-latency configuration (~2s on a stock Chromecast receiver).
+
+All receiver (catt) commands run asynchronously, so the window never freezes
+while the Chromecast is slow to answer.
 """
-import os, re, shutil, socket, signal, subprocess, sys
+import os, shutil, sys
 from PyQt6 import QtCore, QtWidgets
 
-# catt: prefer PATH, fall back to a pipx install.
-CATT = shutil.which("catt") or os.path.expanduser("~/.local/bin/catt")
+from stream_session import (
+    WEB_START_TIMEOUT, player_playing, cast_command, default_sink_monitor, find_catt, launch_stream, list_audio, list_monitors,
+    local_ip_for, parse_scan, stop_stream,
+)
+
+CATT = find_catt()
 # Server scripts live next to this file (works from /usr/share, ~/.local, or src).
 _APPDIR = os.path.dirname(os.path.abspath(__file__))
 SCREEN_SERVER = os.path.join(_APPDIR, "screen_server.py")
 AUDIO_SERVER = os.path.join(_APPDIR, "audio_server.py")
+CATT_TIMEOUT_MS = 12000
 
 # Advanced settings: (QSettings key, default). Defaults = proven ~2s config.
 ADV_DEFAULTS = {
-    "adv/bitrate": 6000,        # kbps, used in CBR mode
+    "adv/bitrate": 16000,       # kbps, used in CBR mode
     "adv/bm": "cbr",            # cbr | qp | vbr
     "adv/quality": "very_high", # preset for qp/vbr modes
     "adv/keyint": 1.0,          # keyframe interval, seconds
@@ -29,82 +37,40 @@ ADV_DEFAULTS = {
     "adv/tune": "performance",  # performance | quality
     "adv/ab": 192,              # audio bitrate kbps (audio-only mode)
     "adv/stream_type": "live",  # live | buffered
+    "adv/player": "web",        # web (low-latency page, ~1 s) | media (stock receiver, ~2-3 s)
 }
-
-
-def _run(cmd, timeout=15):
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
-    except Exception:
-        return ""
-
-
-def list_monitors():
-    mons = []
-    for line in _run(["gpu-screen-recorder", "--list-monitors"]).splitlines():
-        if "|" in line:
-            name, res = line.split("|", 1)
-            mons.append((name.strip(), f"{name.strip()} ({res.strip()})"))
-    return mons
-
-
-def list_audio():
-    devs = []
-    for line in _run(["gpu-screen-recorder", "--list-audio-devices"]).splitlines():
-        if "|" in line:
-            gid, desc = line.split("|", 1)
-            devs.append((gid.strip(), desc.strip()))
-    return devs or [("default_output", "Default output")]
-
-
-def default_sink_monitor():
-    s = _run(["pactl", "get-default-sink"]).strip()
-    return (s + ".monitor") if s else "default"
-
-
-def local_ip_for(dev_ip):
-    """Source IP the host uses to reach the target — correct even with a VPN."""
-    m = re.search(r"src (\S+)", _run(["ip", "-4", "route", "get", dev_ip]))
-    if m:
-        return m.group(1)
-    m = re.search(r"src (\S+)", _run(["ip", "-4", "route", "get", "1.1.1.1"]))
-    return m.group(1) if m else "127.0.0.1"
-
-
-def free_port(base=5581):
-    for p in range(base, base + 30):
-        with socket.socket() as s:
-            try:
-                s.bind(("0.0.0.0", p))
-                return p
-            except OSError:
-                continue
-    return base
-
-
-class ScanThread(QtCore.QThread):
-    done = QtCore.pyqtSignal(list)
-
-    def run(self):
-        devs = []
-        for line in _run([CATT, "scan"], timeout=40).splitlines():
-            parts = [p.strip() for p in line.split(" - ")]
-            if len(parts) >= 2 and parts[0].count(".") == 3:
-                name = parts[1]
-                model = parts[2] if len(parts) > 2 else ""
-                devs.append((name, parts[0], model))
-        self.done.emit(devs)
+PLAYERS = [("media", "Stock media player (stable, ~2-3 s, can pause)"),
+           ("web", "Web player (lower latency, ~1 s)")]
 
 
 class CastApp(QtWidgets.QWidget):
+    # idle -> busy -> casting <-> paused ; any -> busy -> idle on stop
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Cast to TV")
         self.setMinimumWidth(470)
         self.settings = QtCore.QSettings("cast-to-tv", "cast-to-tv")
         self.server = None
+        self.notifier = None
+        self.events = b""
+        self.last_error = ""
         self.current_url = None
-        self.paused = False
+        self.receiver = None
+        self.receiver_name = None
+        self.state = "idle"
+        self.web = False  # current cast uses the low-latency web player
+        self.web_started = False  # the TV's web player has reported frames
+        self.cast_what = ""
+        self.web_timer = QtCore.QTimer(self, singleShot=True, interval=WEB_START_TIMEOUT * 1000)
+        self.web_timer.timeout.connect(self._web_start_timeout)
+        self.closing = False
+        self.scanning = False
+        self.pending = set()  # running catt QProcesses
+        self.scan = QtCore.QProcess(self)
+        self.scan.finished.connect(self._scan_done)
+        self.scan.errorOccurred.connect(self._scan_error)
+        self.scan_timer = QtCore.QTimer(self, singleShot=True, interval=40000)
+        self.scan_timer.timeout.connect(self.scan.kill)
         self._build_ui()
         self._check_deps()
         self._load_lists()
@@ -122,15 +88,18 @@ class CastApp(QtWidgets.QWidget):
         self.start_btn.clicked.connect(self.start)
         self.pause_btn = QtWidgets.QPushButton("Pause")
         self.pause_btn.clicked.connect(self.pause_toggle)
-        self.pause_btn.setEnabled(False)
         self.stop_btn = QtWidgets.QPushButton("Stop")
-        self.stop_btn.clicked.connect(self.stop)
-        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(lambda: self.stop())
         brow = QtWidgets.QHBoxLayout()
         brow.addWidget(self.start_btn)
         brow.addWidget(self.pause_btn)
         brow.addWidget(self.stop_btn)
 
+        # Persistent: scan/cast status messages must not hide missing tools.
+        self.warning = QtWidgets.QLabel()
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("color: #c0392b; font-weight: bold;")
+        self.warning.hide()
         self.status = QtWidgets.QLabel("Idle.")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("color: palette(mid);")
@@ -138,18 +107,20 @@ class CastApp(QtWidgets.QWidget):
         root = QtWidgets.QVBoxLayout(self)
         root.addWidget(self.tabs)
         root.addLayout(brow)
+        root.addWidget(self.warning)
         root.addWidget(self.status)
+        self._update_controls()
 
     def _build_cast_tab(self):
         w = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(w)
 
         self.target = QtWidgets.QComboBox()
-        rescan_btn = QtWidgets.QPushButton("Rescan")
-        rescan_btn.clicked.connect(self.rescan)
+        self.rescan_btn = QtWidgets.QPushButton("Rescan")
+        self.rescan_btn.clicked.connect(self.rescan)
         trow = QtWidgets.QHBoxLayout()
         trow.addWidget(self.target, 1)
-        trow.addWidget(rescan_btn)
+        trow.addWidget(self.rescan_btn)
         form.addRow("Target:", self._wrap(trow))
 
         self.mode_screen = QtWidgets.QRadioButton("Screen + Audio")
@@ -177,9 +148,9 @@ class CastApp(QtWidgets.QWidget):
         form = QtWidgets.QFormLayout(w)
 
         note = QtWidgets.QLabel(
-            "Defaults are the lowest-stable-latency config (~2s on a stock "
-            "Chromecast). Steady streams (CBR + CFR) buffer least; overly "
-            "aggressive values can INCREASE latency.")
+            "Defaults are the lowest-stable-latency config: about 1 s with the "
+            "web player, ~2-3 s with the stock Chromecast player. Steady streams "
+            "(CBR + CFR) buffer least; overly aggressive values can INCREASE latency.")
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
         form.addRow(note)
@@ -229,6 +200,15 @@ class CastApp(QtWidgets.QWidget):
         self.adv_stream.addItems(["live", "buffered"])
         form.addRow("Cast stream type:", self.adv_stream)
 
+        self.adv_player = QtWidgets.QComboBox()
+        for key, label in PLAYERS:
+            self.adv_player.addItem(label, key)
+        self.adv_player.setToolTip(
+            "Web player: opens a small page on the TV (via DashCast) that keeps "
+            "playback near the live edge. Screen mode only; no Pause.")
+        form.addRow("TV player:", self.adv_player)
+        self.adv_player.currentIndexChanged.connect(self._player_changed)
+
         reset = QtWidgets.QPushButton("Reset to defaults")
         reset.clicked.connect(self._reset_advanced)
         form.addRow(reset)
@@ -243,26 +223,58 @@ class CastApp(QtWidgets.QWidget):
         screen = self.mode_screen.isChecked()
         self.monitor.setEnabled(screen)
         self.fps.setEnabled(screen)
+        self._player_changed()
+
+    def _player_changed(self, *_):
+        """Grey out settings the chosen player ignores."""
+        if not hasattr(self, "adv_stream"):
+            return  # still building the UI
+        screen = self.mode_screen.isChecked()
+        web = screen and self.adv_player.currentData() == "web"
+        self.adv_player.setEnabled(screen)        # the web player is screen-only
+        self.adv_frag.setEnabled(not web)         # web: one fragment per frame
+        self.adv_stream.setEnabled(not web)       # web: no stock receiver
 
     def _bm_changed(self, bm=None):
         bm = bm or self.adv_bm.currentText()
         self.adv_bitrate.setEnabled(bm == "cbr")
         self.adv_quality.setEnabled(bm != "cbr")
 
+
     def _check_deps(self):
-        missing = [t for t in ("gpu-screen-recorder", "ffmpeg", "pactl")
+        missing = [t for t in ("gpu-screen-recorder", "ffmpeg", "pactl", "ip")
                    if not shutil.which(t)]
         if not (CATT and os.path.exists(CATT)):
             missing.append("catt")
         if missing:
-            self.status.setText("Missing: " + ", ".join(missing) +
-                                " — see the README to install dependencies.")
+            self.warning.setText("Missing: " + ", ".join(missing) +
+                                 " — see the README to install dependencies.")
+            self.warning.show()
+
+    def _update_controls(self):
+        idle = self.state == "idle"
+        live = self.state in ("casting", "paused")
+        self.start_btn.setEnabled(idle and not self.scanning)
+        # The web player has no media controls to pause.
+        self.pause_btn.setEnabled(live and not self.web)
+        self.pause_btn.setText("Resume" if self.state == "paused" else "Pause")
+        self.stop_btn.setEnabled(live)
+        for w in (self.target, self.mode_screen, self.mode_audio, self.audio):
+            w.setEnabled(idle)
+        self.rescan_btn.setEnabled(idle and not self.scanning)
+        self.monitor.setEnabled(idle and self.mode_screen.isChecked())
+        self.fps.setEnabled(idle and self.mode_screen.isChecked())
+        self.tabs.widget(1).setEnabled(idle)
+
+    def _set_state(self, state):
+        self.state = state
+        self._update_controls()
 
     # ---------- settings ----------
 
     def _load_lists(self):
-        for name, label in list_monitors():
-            self.monitor.addItem(label, name)
+        for name, res in list_monitors():
+            self.monitor.addItem(f"{name} ({res})", name)
         for gid, desc in list_audio():
             self.audio.addItem(desc, gid)
         lm = self.settings.value("monitor")
@@ -290,6 +302,8 @@ class CastApp(QtWidgets.QWidget):
         self.adv_tune.setCurrentText(str(self._adv("adv/tune")))
         self.adv_ab.setValue(int(self._adv("adv/ab")))
         self.adv_stream.setCurrentText(str(self._adv("adv/stream_type")))
+        i = self.adv_player.findData(str(self._adv("adv/player")))
+        self.adv_player.setCurrentIndex(max(i, 0))
         self._bm_changed()
 
     def _reset_advanced(self):
@@ -298,9 +312,11 @@ class CastApp(QtWidgets.QWidget):
         self._load_advanced()
         self.status.setText("Advanced settings reset to defaults.")
 
+
     def _save(self):
-        if d := self.target.currentData():
-            self.settings.setValue("target", list(d))
+        self.settings.setValue("target_ip", self.receiver)
+        self.settings.setValue("target_name", self.receiver_name)
+        self.settings.remove("target")  # old (name, ip) format
         self.settings.setValue("monitor", self.monitor.currentData())
         self.settings.setValue("audio", self.audio.currentData())
         self.settings.setValue("fps", self.fps.currentText())
@@ -314,141 +330,348 @@ class CastApp(QtWidgets.QWidget):
         self.settings.setValue("adv/tune", self.adv_tune.currentText())
         self.settings.setValue("adv/ab", self.adv_ab.value())
         self.settings.setValue("adv/stream_type", self.adv_stream.currentText())
+        self.settings.setValue("adv/player", self.adv_player.currentData())
+
+    def _saved_target(self):
+        """(ip, name) of the last target; reads the old [name, ip] format too."""
+        ip, name = self.settings.value("target_ip"), self.settings.value("target_name")
+        old = self.settings.value("target")
+        if not ip and isinstance(old, (list, tuple)) and len(old) == 2:
+            name, ip = old
+        return ip, name
 
     # ---------- device scan ----------
 
     def rescan(self):
+        if self.state != "idle" or self.scanning:
+            return
+        self.scanning = True
         self.status.setText("Scanning for cast devices…")
         self.target.clear()
-        self._scan = ScanThread()
-        self._scan.done.connect(self._scan_done)
-        self._scan.start()
+        self._update_controls()
+        self.scan_timer.start()
+        self.scan.start(CATT, ["scan"])
 
-    def _scan_done(self, devs):
+    def _finish_scan(self):
+        self.scan_timer.stop()
+        self.scanning = False
+        self._update_controls()
+
+    def _scan_error(self, error):
+        if self.closing or error != QtCore.QProcess.ProcessError.FailedToStart:
+            return
+        self._finish_scan()
+        self.status.setText(f"Could not start device scan: {self.scan.errorString()}")
+
+    def _scan_done(self, exit_code, exit_status):
+        if self.closing:
+            return
+        self._finish_scan()
+        if exit_code or exit_status != QtCore.QProcess.ExitStatus.NormalExit:
+            self.status.setText("Device scan failed. Try Rescan.")
+            return
+        devs = parse_scan(bytes(self.scan.readAllStandardOutput()).decode(errors="replace"))
         for name, ip, model in devs:
-            self.target.addItem(f"{name}  — {model}" if model else name, (name, ip))
-        if devs:
-            last = self.settings.value("target")
-            if last is not None:
-                key = tuple(last) if isinstance(last, list) else last
-                if (i := self.target.findData(key)) >= 0:
-                    self.target.setCurrentIndex(i)
-            self.status.setText(f"Found {len(devs)} device(s). Ready.")
-        else:
+            i = self.target.count()
+            self.target.addItem(f"{name}  — {model}" if model else name, ip)
+            self.target.setItemData(i, name, QtCore.Qt.ItemDataRole.UserRole + 1)
+        if not devs:
             self.status.setText("No cast devices found. Try Rescan.")
+            return
+        ip, name = self._saved_target()
+        # Match by IP first; fall back to the name if DHCP gave it a new IP.
+        i = self.target.findData(ip) if ip else -1
+        if i < 0 and name:
+            i = self.target.findData(name, QtCore.Qt.ItemDataRole.UserRole + 1)
+        if i >= 0:
+            self.target.setCurrentIndex(i)
+        self.status.setText(f"Found {len(devs)} device(s). Ready.")
+
+    # ---------- receiver commands (async) ----------
+
+    def _catt(self, receiver, args, done, retry=True):
+        """Run `catt -d receiver args...` without blocking; done(ok, message)."""
+        proc = QtCore.QProcess(self)
+        timer = QtCore.QTimer(self, singleShot=True, interval=CATT_TIMEOUT_MS)
+        action = args[0]
+        finished = False
+        timed_out = False
+
+        def finish(ok, message):
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            timer.stop()
+            timer.deleteLater()
+            proc.deleteLater()
+            if not ok and retry and "No device found" in message:
+                # The receiver sometimes misses the first connection attempt.
+                self._catt(receiver, args, done, retry=False)
+            else:
+                done(ok, message)
+            self.pending.discard(proc)
+            if self.closing and not self.pending:
+                QtWidgets.QApplication.quit()
+
+        def on_finished(code, status):
+            out = bytes(proc.readAllStandardOutput()).decode(errors="replace").strip()
+            err = bytes(proc.readAllStandardError()).decode(errors="replace").strip()
+            if timed_out:
+                finish(False, f"Receiver {action} timed out")
+            elif code == 0 and status == QtCore.QProcess.ExitStatus.NormalExit:
+                finish(True, out)
+            else:
+                finish(False, f"Receiver {action} failed: {err or out or f'exit code {code}'}")
+
+        def on_error(error):
+            if error == QtCore.QProcess.ProcessError.FailedToStart:
+                finish(False, f"Could not run catt: {proc.errorString()}")
+
+        def on_timeout():
+            # Kill first; finished then fires and reports the timeout, so the
+            # QProcess is never deleted while still running.
+            nonlocal timed_out
+            timed_out = True
+            proc.kill()
+
+        proc.finished.connect(on_finished)
+        proc.errorOccurred.connect(on_error)
+        timer.timeout.connect(on_timeout)
+        self.pending.add(proc)
+        timer.start()
+        proc.start(CATT, ["-d", receiver, *args])
+
+    # ---------- stream server ----------
+
+    def _watch_server(self):
+        self.events = b""
+        self.last_error = ""
+        self.notifier = QtCore.QSocketNotifier(
+            self.server.stdout.fileno(), QtCore.QSocketNotifier.Type.Read, self)
+        self.notifier.activated.connect(self._server_output)
+
+    def _server_output(self):
+        try:
+            data = os.read(self.server.stdout.fileno(), 4096)
+        except OSError:
+            data = b""
+        if not data:
+            self._server_gone()
+            return
+        self.events += data
+        *lines, self.events = self.events.split(b"\n")
+        for line in lines:
+            event = line.decode(errors="replace").strip()
+            if event.startswith("error "):
+                self.last_error = event[6:]
+                self.status.setText(self.last_error)
+            elif self.web and not self.web_started and player_playing(event):
+                self.web_started = True
+                self.web_timer.stop()
+                if self.state == "casting":
+                    self.status.setText(self.last_error or f"Casting {self.cast_what} to {self.receiver_name}.")
+
+    def _web_start_timeout(self):
+        if self.web and not self.web_started and self.state == "casting":
+            self.stop(f"{self.receiver_name} did not start the web player within "
+                      f"{WEB_START_TIMEOUT} s (DashCast may have failed). "
+                      "Try Advanced → TV player → Stock media player.")
+
+    def _server_gone(self):
+        """The stream server exited on its own (crash or capture failure)."""
+        receiver = self.receiver
+        self._reset_cast()
+        self.status.setText(" ".join(filter(None, ("The stream stopped unexpectedly.", self.last_error))))
+        if receiver:
+            self._catt(receiver, ["stop"], lambda ok, msg: None)
+
+    def _close_stream(self):
+        if self.notifier is not None:
+            self.notifier.setEnabled(False)
+            self.notifier.deleteLater()
+            self.notifier = None
+        if self.server is not None:
+            stop_stream(self.server)
+            self.server = None
 
     # ---------- casting ----------
 
     def start(self):
-        data = self.target.currentData()
-        if not data:
+        if self.state != "idle":
+            return
+        ip = self.target.currentData()
+        if not ip:
             self.status.setText("Pick a target device first.")
             return
-        name, ip = data
-        port = free_port()
+        name = self.target.itemData(self.target.currentIndex(), QtCore.Qt.ItemDataRole.UserRole + 1) or ip
         host_ip = local_ip_for(ip)
+        if not host_ip:
+            self.status.setText(f"No IPv4 route to {name}.")
+            return
+        # Let the server choose and reserve an available port in a single bind.
+        port = "0"
 
         if self.mode_screen.isChecked():
-            cmd = ["python3", SCREEN_SERVER,
-                   self.monitor.currentData(), str(port),
-                   self.audio.currentData(), self.fps.currentText(),
-                   "--bitrate", str(self.adv_bitrate.value()),
-                   "--bm", self.adv_bm.currentText(),
-                   "--quality", self.adv_quality.currentText(),
-                   "--keyint", str(self.adv_keyint.value()),
-                   "--fm", self.adv_fm.currentText(),
-                   "--frag-ms", str(self.adv_frag.value()),
-                   "--tune", self.adv_tune.currentText()]
-            url = f"http://{host_ip}:{port}/screen.mp4"
-            what = f"{self.monitor.currentData()} + audio"
+            monitor = self.monitor.currentData()
+            if not monitor:
+                self.status.setText("No monitor available for screen capture.")
+                return
+            script, mode = SCREEN_SERVER, "screen"
+            args = [
+                monitor, port, self.audio.currentData(), self.fps.currentText(),
+                "--bitrate", str(self.adv_bitrate.value()),
+                "--bm", self.adv_bm.currentText(),
+                "--quality", self.adv_quality.currentText(),
+                "--keyint", str(self.adv_keyint.value()),
+                "--fm", self.adv_fm.currentText(),
+                "--frag-ms", str(self.adv_frag.value()),
+                "--tune", self.adv_tune.currentText(),
+            ]
+            web = self.adv_player.currentData() == "web"
+            if web:
+                args.append("--web")
+            what = f"{monitor} + audio"
         else:
             gid = self.audio.currentData()
-            src = default_sink_monitor() if gid == "default_output" else gid
-            cmd = ["python3", AUDIO_SERVER, src, str(port),
-                   "--ab", str(self.adv_ab.value())]
-            url = f"http://{host_ip}:{port}/audio.mp3"
+            src = {"default_output": default_sink_monitor(),
+                   "default_input": "@DEFAULT_SOURCE@"}.get(gid, gid)
+            script, mode = AUDIO_SERVER, "audio"
+            args = [src, port, "--ab", str(self.adv_ab.value())]
+            web = False  # the web player is screen-only
             what = "audio"
 
         try:
-            self.server = subprocess.Popen(cmd, start_new_session=True)
-        except Exception as e:
-            self.status.setText(f"Failed to start stream server: {e}")
+            self.server, url = launch_stream(script, args, host_ip, ip, mode, web=web)
+        except (OSError, RuntimeError) as exc:
+            self.server = None
+            self.status.setText(f"Could not start casting: {exc}")
             return
-        subprocess.run([CATT, "-d", name, "cast",
-                        "--stream-type", self.adv_stream.currentText(), url],
-                       capture_output=True, text=True)
-        self.current_url = url
-        self.paused = False
+        self._watch_server()
+        self.current_url, self.receiver, self.receiver_name = url, ip, name
+        self.web = web
+        self.web_started = False
+        if web:
+            what += " (low-latency web player)"
+        self.cast_what = what
         self._save()
-        self.start_btn.setEnabled(False)
-        self.pause_btn.setEnabled(True)
-        self.pause_btn.setText("Pause")
-        self.stop_btn.setEnabled(True)
-        self._set_inputs_enabled(False)
-        self.status.setText(f"Casting {what} to {name}. (give it a few seconds)")
+        self._set_state("busy")
+        self.status.setText(f"Connecting to {name}…")
+
+        def started(ok, message):
+            if self.server is None or self.closing:
+                return  # the stream already ended / the window is closing
+            if not ok:
+                # A capture error from the server is the root cause; show it first.
+                cause = " ".join(filter(None, (self.last_error, message)))
+                self._reset_cast()
+                self.status.setText(f"Could not start casting: {cause}")
+                return
+            self._set_state("casting")
+            if web and not self.web_started:
+                # DashCast accepted the page; wait for it to report frames.
+                self.web_timer.start()
+                self.status.setText(self.last_error or f"Opening the web player on {name}…")
+                return
+            self.status.setText(self.last_error or f"Casting {what} to {name}. (give it a few seconds)")
+
+        self._catt(ip, cast_command(url, self.adv_stream.currentText(), web), started)
 
     def pause_toggle(self):
-        d = self.target.currentData()
-        if not d:
+        if self.state == "casting":
+            self._set_state("busy")
+
+            def paused(ok, message):
+                if self.state != "busy" or self.server is None:
+                    return
+                self._set_state("paused" if ok else "casting")
+                self.status.setText("Paused on the TV. Resume rejoins the live desktop."
+                                    if ok else message)
+
+            self._catt(self.receiver, ["pause"], paused)
+        elif self.state == "paused":
+            self._set_state("busy")
+            self.status.setText("Resuming…")
+            self._catt(self.receiver, ["stop"], self._resume_recast)
+
+    def _resume_recast(self, ok, message):
+        # Recast to rejoin the live edge instead of resuming the frozen buffer.
+        if self.state != "busy" or self.server is None:
             return
-        name = d[0]
-        if not self.paused:
-            # Pause ON the receiver -> TV freezes instantly.
-            subprocess.run([CATT, "-d", name, "pause"], capture_output=True, text=True)
-            self.paused = True
-            self.pause_btn.setText("Resume")
-            self.status.setText("Paused on the TV. Resume rejoins the live desktop.")
-        else:
-            # A mirror has no position to keep: resuming the frozen buffer would
-            # permanently add the pause duration to the latency, so re-cast to
-            # rejoin the live edge instead.
-            subprocess.run([CATT, "-d", name, "stop"], capture_output=True, text=True)
-            QtCore.QThread.msleep(800)
-            subprocess.run([CATT, "-d", name, "cast",
-                            "--stream-type", self.adv_stream.currentText(),
-                            self.current_url],
-                           capture_output=True, text=True)
-            self.paused = False
-            self.pause_btn.setText("Pause")
+        if not ok:
+            self._set_state("paused")
+            self.status.setText(message)
+            return
+
+        def recast():
+            if self.state != "busy" or self.server is None:
+                return
+            self._catt(self.receiver, ["cast", "--stream-type",
+                                       self.adv_stream.currentText(), self.current_url], resumed)
+
+        def resumed(ok, message):
+            if self.state != "busy" or self.server is None:
+                return
+            if not ok:
+                self._reset_cast()
+                self.status.setText(f"Could not resume casting: {message}")
+                return
+            self._set_state("casting")
             self.status.setText("Resuming at the live desktop… (a few seconds)")
 
-    def stop(self):
-        d = self.target.currentData()
-        if d:
-            subprocess.run([CATT, "-d", d[0], "stop"], capture_output=True, text=True)
-        QtCore.QThread.msleep(600)
-        if self.server:
-            try:
-                os.killpg(os.getpgid(self.server.pid), signal.SIGTERM)
-            except Exception:
-                pass
-            self.server = None
-        for pat in ("screen_server.py", "audio_server.py", "gpu-screen-recorder -w"):
-            subprocess.run(["pkill", "-f", pat], capture_output=True)
-        self.paused = False
-        self.start_btn.setEnabled(True)
-        self.pause_btn.setEnabled(False)
-        self.pause_btn.setText("Pause")
-        self.stop_btn.setEnabled(False)
-        self._set_inputs_enabled(True)
-        self.status.setText("Stopped.")
+        QtCore.QTimer.singleShot(800, recast)
 
-    def _set_inputs_enabled(self, on):
-        for w in (self.target, self.mode_screen, self.mode_audio, self.audio):
-            w.setEnabled(on)
-        self.monitor.setEnabled(on and self.mode_screen.isChecked())
-        self.fps.setEnabled(on and self.mode_screen.isChecked())
-        self.tabs.widget(1).setEnabled(on)
+    def _reset_cast(self):
+        self.web = False
+        self.web_started = False
+        self.web_timer.stop()
+        self._close_stream()
+        self.current_url = None
+        self.receiver = None
+        self._set_state("idle")
+
+    def stop(self, reason=None):
+        receiver = self.receiver
+        self._reset_cast()
+        if not receiver:
+            self.status.setText(reason or "Stopped.")
+            return
+        # Stay busy until the TV confirms, so a quick re-Start isn't stopped by it.
+        self._set_state("busy")
+        self.status.setText("Stopping…")
+
+        def stopped(ok, message):
+            self._set_state("idle")
+            self.status.setText(reason or ("Stopped." if ok else f"Local stream stopped. {message}"))
+
+        self._catt(receiver, ["stop"], stopped)
 
     def closeEvent(self, e):
-        if self.stop_btn.isEnabled():
-            self.stop()
+        if self.closing:
+            e.accept()
+            return
+        self.closing = True
+        self.scan_timer.stop()
+        if self.scan.state() != QtCore.QProcess.ProcessState.NotRunning:
+            self.scan.kill()
+            self.scan.waitForFinished()
+        if self.receiver:
+            self.stop()  # stops the local stream now, tells the TV in the background
+        self._close_stream()
+        if self.pending:
+            # Finish talking to the TV out of sight; _catt quits when done.
+            self.hide()
+            e.ignore()
+            return
         e.accept()
+        QtWidgets.QApplication.quit()
 
 
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Cast to TV")
+    # closeEvent quits explicitly (possibly after telling the TV to stop).
+    app.setQuitOnLastWindowClosed(False)
     w = CastApp()
     w.show()
     sys.exit(app.exec())

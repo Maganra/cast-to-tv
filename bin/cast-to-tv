@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Launch the Cast to TV GUI. Finds the app wherever it was installed.
-for d in "$HOME/.local/share/cast-to-tv" /usr/share/cast-to-tv /usr/local/share/cast-to-tv; do
-  if [ -f "$d/cast_to_tv.py" ]; then
+# Launch the Cast to TV GUI. Prefers the copy next to this script (a git
+# checkout, or the matching ~/.local or /usr install), then other installs.
+here="$(dirname "$(readlink -f "$0")")"
+for d in "$here/../src" "$here/../share/cast-to-tv" "$HOME/.local/share/cast-to-tv" /usr/share/cast-to-tv /usr/local/share/cast-to-tv; do
+  if [ -f "$d/cast_to_tv.py" ] && [ -f "$d/stream_session.py" ]; then
     exec python3 "$d/cast_to_tv.py" "$@"
   fi
 done

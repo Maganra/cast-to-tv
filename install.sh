@@ -11,7 +11,7 @@ APPS="$HOME/.local/share/applications"
 
 echo "== Checking dependencies =="
 miss=()
-for c in python3 ffmpeg gpu-screen-recorder pactl ip pkill; do
+for c in python3 ffmpeg gpu-screen-recorder pactl ip; do
   command -v "$c" >/dev/null || miss+=("$c")
 done
 python3 -c "import PyQt6.QtWidgets" 2>/dev/null || miss+=("python-pyqt6 (PyQt6)")
@@ -31,11 +31,15 @@ mkdir -p "$SHARE" "$BIN" "$APPS"
 install -Dm644 src/cast_to_tv.py    "$SHARE/cast_to_tv.py"
 install -Dm644 src/screen_server.py "$SHARE/screen_server.py"
 install -Dm644 src/audio_server.py  "$SHARE/audio_server.py"
+install -Dm644 src/stream_session.py "$SHARE/stream_session.py"
+install -Dm644 src/web_player.html "$SHARE/web_player.html"
 install -Dm755 bin/cast-to-tv  "$BIN/cast-to-tv"
 install -Dm755 bin/cast-screen "$BIN/cast-screen"
 install -Dm755 bin/cast-audio  "$BIN/cast-audio"
 install -Dm755 bin/cast-pause  "$BIN/cast-pause"
-install -Dm644 cast-to-tv.desktop "$APPS/cast-to-tv.desktop"
+# Absolute Exec path: app menus often don't have ~/.local/bin on their PATH.
+sed "s|^Exec=.*|Exec=\"$BIN/cast-to-tv\"|" cast-to-tv.desktop > "$APPS/cast-to-tv.desktop"
+chmod 644 "$APPS/cast-to-tv.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
 
 echo "== Done =="
