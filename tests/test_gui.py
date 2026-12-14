@@ -110,6 +110,9 @@ class GuiTests(unittest.TestCase):
         w = self.window()
         self.start_web(w)
         self.assertTrue(self.wait(lambda: w.web_started), w.status.text())
+        args = w.server.args
+        self.assertEqual(args[args.index("--codec") + 1], "hevc")
+        self.assertEqual(args[args.index("--bitrate") + 1], "13000")
         self.assertEqual(w.state, "casting")
         self.assertTrue(w.status.text().startswith("Casting"), w.status.text())
         self.assertFalse(w.pause_btn.isEnabled())
@@ -128,6 +131,28 @@ class GuiTests(unittest.TestCase):
         self.assertIn("did not start the web player", w.status.text())
         self.assertFalse(w.web)
         self.assertEqual(self.calls(), ["cast_site", "stop"])
+
+    def test_codec_default_and_bitrate_follow(self):
+        w = self.window()
+        self.assertEqual(w.adv_codec.currentData(), "hevc")
+        self.assertEqual(w.adv_bitrate.value(), 13000)
+        w.adv_codec.setCurrentIndex(w.adv_codec.findData("h264"))
+        self.assertEqual(w.adv_bitrate.value(), 16000)  # that codec's default
+        w.adv_bitrate.setValue(9000)                    # a custom value stays
+        w.adv_codec.setCurrentIndex(w.adv_codec.findData("hevc"))
+        self.assertEqual(w.adv_bitrate.value(), 9000)
+        w.mode_audio.setChecked(True)
+        self.assertFalse(w.adv_codec.isEnabled())
+
+    def test_old_h264_bitrate_is_upgraded_for_hevc(self):
+        settings = QtCore.QSettings("cast-to-tv", "cast-to-tv")
+        settings.setValue("adv/bitrate", 16000)   # saved by the H.264-only version
+        settings.sync()
+        self.assertEqual(self.window().adv_bitrate.value(), 13000)
+        settings.setValue("adv/codec", "h264")     # chosen explicitly: keep it
+        settings.sync()
+        w = self.window()
+        self.assertEqual((w.adv_codec.currentData(), w.adv_bitrate.value()), ("h264", 16000))
 
     def test_options_the_player_ignores_are_greyed(self):
         w = self.window()

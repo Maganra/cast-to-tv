@@ -12,7 +12,7 @@
 # WORSE, not better.
 import argparse
 from pathlib import Path
-from stream_session import add_stream_options, serve_stream
+from stream_session import CODEC_BITRATE, DEFAULT_CODEC, add_stream_options, serve_stream
 
 ap = argparse.ArgumentParser(description="Screen+audio -> live fMP4 HTTP stream")
 ap.add_argument("monitor")
@@ -34,13 +34,14 @@ ap.add_argument("--frag-ms", type=float, default=500, help="MP4 fragment duratio
 ap.add_argument("--tune", default="performance", choices=["performance", "quality"])
 ap.add_argument("--cr", default="limited", choices=["limited", "full"],
                 help="colour range (limited = 16-235, full = 0-255)")
+ap.add_argument("--codec", default=DEFAULT_CODEC, choices=sorted(CODEC_BITRATE),
+                help="video codec (hevc: better quality per bit, if the TV can play it)")
 ap.add_argument("--web", action="store_true",
                 help="also serve the low-latency web player page")
 add_stream_options(ap)
 args = ap.parse_args()
 
-bitrate = args.bitrate_flag or args.bitrate or "16000"
-quality = bitrate if args.bm == "cbr" else args.quality
+bitrate = args.bitrate_flag or args.bitrate or str(CODEC_BITRATE[args.codec])
 fragment_us = str(int(args.frag_ms * 1000))
 if args.web:
     # One fragment per frame, cut by time so each holds audio AND video:
@@ -48,21 +49,37 @@ if args.web:
     # advance its buffer only once per second when audio is present.
     fragment_us = str(int(1_000_000 / float(args.fps)))
 
-capture = [
-    "gpu-screen-recorder", "-w", args.monitor, "-f", args.fps, "-a", args.audio,
-    "-k", "h264", "-ac", "aac", "-keyint", args.keyint, "-bm", args.bm,
-    "-q", quality, "-fm", args.fm, "-tune", args.tune, "-cr", args.cr, "-c", "matroska",
-    # gpu-screen-recorder writes matroska in ~0.23 s clusters by default; the
-    # web player needs a steady per-frame flow, so close a cluster per frame.
-    *(["-ffmpeg-opts", "cluster_time_limit=0"] if args.web else []),
-    "-o", "/dev/stdout",
-]
-remux = [
-    "ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
-    "-flags", "low_delay", "-i", "pipe:", "-c", "copy", "-f", "mp4",
-    "-movflags", ("frag_custom" if args.web else "frag_keyframe")
-    + "+empty_moov+default_base_moof",
-    "-frag_duration", fragment_us, "-flush_packets", "1", "pipe:",
-]
+
+def commands(codec, bitrate):
+    """Capture + remux pipeline for one codec."""
+    quality = bitrate if args.bm == "cbr" else args.quality
+    capture = [
+        "gpu-screen-recorder", "-w", args.monitor, "-f", args.fps, "-a", args.audio,
+        "-k", codec, "-ac", "aac", "-keyint", args.keyint, "-bm", args.bm,
+        "-q", quality, "-fm", args.fm, "-tune", args.tune, "-cr", args.cr, "-c", "matroska",
+        # gpu-screen-recorder writes matroska in ~0.23 s clusters by default; the
+        # web player needs a steady per-frame flow, so close a cluster per frame.
+        *(["-ffmpeg-opts", "cluster_time_limit=0"] if args.web else []),
+        "-o", "/dev/stdout",
+    ]
+    remux = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
+        "-flags", "low_delay", "-i", "pipe:", "-c", "copy",
+        # Browsers and Cast receivers expect HEVC in MP4 tagged hvc1.
+        *(["-tag:v", "hvc1"] if codec == "hevc" else []), "-f", "mp4",
+        "-movflags", ("frag_custom" if args.web else "frag_keyframe")
+        + "+empty_moov+default_base_moof",
+        "-frag_duration", fragment_us, "-flush_packets", "1", "pipe:",
+    ]
+    return [capture, remux]
+
+
+fallback = None
+if args.web and args.codec != "h264":
+    # The web player asks for H.264 if the TV can't decode HEVC. Keep a custom
+    # bitrate; move the HEVC default to the H.264 default.
+    h264_bitrate = (str(CODEC_BITRATE["h264"]) if bitrate == str(CODEC_BITRATE[args.codec])
+                    else bitrate)
+    fallback = commands("h264", h264_bitrate)
 page = Path(__file__).with_name("web_player.html").read_bytes() if args.web else None
-serve_stream(args, "screen", [capture, remux], page)
+serve_stream(args, "screen", commands(args.codec, bitrate), page, fallback)

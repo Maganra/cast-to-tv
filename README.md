@@ -10,7 +10,7 @@ not real-time/interactive use or gaming.
 
 ## How it works
 
-`gpu-screen-recorder` captures the screen (hardware-encoded H.264) plus audio →
+`gpu-screen-recorder` captures the screen (hardware-encoded HEVC, or H.264) plus audio →
 `ffmpeg` remuxes to live fragmented MP4 (or MP3 for audio-only) → a tiny HTTP
 server serves it → [`catt`](https://github.com/skorokithakis/catt) tells the
 Chromecast to play it as a **live** stream.
@@ -45,7 +45,8 @@ makepkg -si                           # builds & installs this package
 - Launch **Cast to TV** from your app menu, or run `cast-to-tv`.
 - Pick a **target device**, **mode** (Screen+Audio / Audio only), **monitor**,
   and **audio output**, then **Start**. It remembers your last choices.
-- The **Advanced tab** exposes the encoder/stream knobs: bitrate & bitrate
+- The **Advanced tab** exposes the encoder/stream knobs: video codec (HEVC or
+  H.264; switching moves the bitrate to that codec's default), bitrate & bitrate
   mode (CBR/QP/VBR), quality preset, keyframe interval, frame-rate mode,
   MP4 fragment duration, encoder tune, audio bitrate, and cast stream type
   (live/buffered), plus the TV player. Defaults are the lowest-stable-latency
@@ -64,7 +65,7 @@ makepkg -si                           # builds & installs this package
 
 ```bash
 cast-screen                 # largest monitor + audio to the first cast device
-CAST_DEVICE="My TV" CAST_MONITOR=DP-2 CAST_FPS=30 CAST_BITRATE=16000 cast-screen
+CAST_DEVICE="My TV" CAST_MONITOR=DP-2 CAST_FPS=30 CAST_BITRATE=13000 cast-screen
 cast-audio                  # system audio to the first cast device
 cast-pause                  # pause / resume (bind it to a hotkey)
 ```
@@ -76,7 +77,8 @@ Environment variables:
 | `CAST_DEVICE` | all | device name (exact, case-insensitive) or IP (first device found) |
 | `CAST_MONITOR` | cast-screen | monitor name, see `gpu-screen-recorder --list-monitors` (largest) |
 | `CAST_FPS` | cast-screen | frame rate (30) |
-| `CAST_BITRATE` | cast-screen | video bitrate in kbps (16000; 25000+ made a Google TV drop frames) |
+| `CAST_CODEC` | cast-screen | `hevc` (default; sharper at the same bitrate) or `h264` (for TVs without HEVC) |
+| `CAST_BITRATE` | cast-screen | video bitrate in kbps (13000 for HEVC, 16000 for H.264: the most a Google TV decoded without dropping frames) |
 | `CAST_AUDIO` | cast-screen, cast-audio | audio device: a gpu-screen-recorder id for cast-screen (`default_output`), a PulseAudio/PipeWire source for cast-audio (default output's monitor) |
 | `CAST_PORT` | cast-screen, cast-audio | stream port (0 = any free port) |
 | `CAST_PLAYER` | cast-screen | `media` (stock player, CLI default) or `web` (low-latency, see below) |
@@ -104,6 +106,9 @@ past 2.5 s. The stream is cut into one fragment per frame for it.
   (reconnecting, or muted if audio autoplay is blocked). Add `?debug=1` to the
   page URL to show the live buffer size, or run with `CAST_DEBUG=1` to print the
   TV's playback stats on the PC.
+- If the TV's browser can't decode HEVC, the page asks the PC for H.264 and
+  switches automatically within a few seconds (the app and `cast-screen` say
+  so). The stock player has no such check: on a TV without HEVC, choose H.264.
 - "Casting" is only reported once the TV's page shows decoded frames; if it
   hasn't within 30 s, the cast is stopped with an error.
 - DashCast is a third-party receiver app; if it fails, use the stock player.

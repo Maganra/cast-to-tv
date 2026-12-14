@@ -189,6 +189,41 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(response.status, 404)
         self.assertEqual(len(self.events), 1)
 
+    def test_h264_fallback_for_tvs_without_hevc(self):
+        h264 = [sys.executable, "-c",
+                "import sys, time\nwhile True:\n    sys.stdout.buffer.write(b'y' * 4096); sys.stdout.flush(); time.sleep(0.01)"]
+        server = ss.StreamServer("127.0.0.1", 0, "127.0.0.1", "tok", "screen", [STREAM],
+                                 page=b"<html>player</html>", fallback=[h264])
+        self.events = []
+        server.emit = self.events.append
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.stop_captures(), server.server_close()))
+        _, response = self.request(server, path="/tok/screen.mp4")
+        self.assertEqual(response.read(10), b"x" * 10)  # the main (HEVC) stream
+        response.close()
+        self.assertEqual(self.events, [])
+        _, response = self.request(server, path="/tok/screen.mp4?fallback=h264")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(10), b"y" * 10)  # the H.264 stream
+        self.assertEqual(len(self.events), 1)
+        self.assertTrue(self.events[0].startswith("notice "))
+        _, response = self.request(server, path="/wrong/screen.mp4?fallback=h264")
+        self.assertEqual(response.status, 404)
+
+    def test_fallback_request_without_fallback_gets_main_stream(self):
+        server = self.start_server([STREAM])
+        _, response = self.request(server, path="/tok/audio.mp3?fallback=h264")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(10), b"x" * 10)
+        self.assertEqual(self.events, [])
+
+    def test_video_settings(self):
+        self.assertEqual(ss.video_settings({}), ("hevc", "13000"))
+        self.assertEqual(ss.video_settings({"CAST_CODEC": "H264"}), ("h264", "16000"))
+        self.assertEqual(ss.video_settings({"CAST_CODEC": "hevc", "CAST_BITRATE": "9000"}), ("hevc", "9000"))
+        with self.assertRaises(RuntimeError):
+            ss.video_settings({"CAST_CODEC": "av1"})
+
     def test_player_playing(self):
         self.assertTrue(ss.player_playing("player lag_ms=900&ready=4&paused=false&frames=30"))
         # Browsers without frame counts: playback time must have advanced.

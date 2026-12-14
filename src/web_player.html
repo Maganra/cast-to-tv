@@ -50,10 +50,24 @@ function concat(a, b) {
 }
 
 // Build the MSE codec string from the init segment (avcC profile bytes).
+// HEVC codec string (ISO/IEC 14496-15 annex E) from the hvcC record.
+function hevcCodec(init, at) {
+  const c = at + 4;                       // HEVCDecoderConfigurationRecord
+  const space = init[c + 1] >> 6, tier = (init[c + 1] >> 5) & 1, profile = init[c + 1] & 31;
+  let compat = 0;                         // 32 flags, written bit-reversed
+  for (let i = 0; i < 4; i++) compat = (compat << 8) | init[c + 2 + i];
+  let reversed = 0;
+  for (let i = 0; i < 32; i++) reversed = (reversed * 2) + ((compat >>> i) & 1);
+  const constraints = [...init.slice(c + 6, c + 12)];
+  while (constraints.length > 1 && constraints[constraints.length - 1] === 0) constraints.pop();
+  return ["hvc1", ["", "A", "B", "C"][space] + profile, reversed.toString(16).toUpperCase(),
+          (tier ? "H" : "L") + init[c + 12], ...constraints.map((b) => hex(b).toUpperCase())].join(".");
+}
+
 function mimeFor(init) {
-  const avcc = indexOf(init, "avcC");
-  const video = avcc >= 0
-    ? "avc1." + hex(init[avcc + 5]) + hex(init[avcc + 6]) + hex(init[avcc + 7])
+  const avcc = indexOf(init, "avcC"), hvcc = indexOf(init, "hvcC");
+  const video = hvcc >= 0 ? hevcCodec(init, hvcc)
+    : avcc >= 0 ? "avc1." + hex(init[avcc + 5]) + hex(init[avcc + 6]) + hex(init[avcc + 7])
     : "avc1.640028";
   const audio = indexOf(init, "mp4a") >= 0 ? ",mp4a.40.2" : "";
   return `video/mp4; codecs="${video}${audio}"`;
@@ -75,7 +89,8 @@ async function run() {
   video.src = URL.createObjectURL(media);
   await new Promise((resolve) => media.addEventListener("sourceopen", resolve, { once: true }));
 
-  const response = await fetch("screen.mp4", { cache: "no-store" });
+  const fallback = query.get("fallback") === "h264";
+  const response = await fetch(fallback ? "screen.mp4?fallback=h264" : "screen.mp4", { cache: "no-store" });
   if (!response.ok) throw new Error(`stream: HTTP ${response.status}`);
   const reader = response.body.getReader();
   let head = new Uint8Array(0);
@@ -106,8 +121,20 @@ async function run() {
     if (!buffer) {
       head = concat(head, value);
       if (indexOf(head, "moof") < 0) continue;   // init segment not complete yet
-      buffer = media.addSourceBuffer(mimeFor(head));
-      window.castPlayer = { media, buffer, mime: mimeFor(head) };  // for debugging
+      const mime = mimeFor(head);
+      try {
+        if (!MediaSource.isTypeSupported(mime)) throw new Error("unsupported");
+        buffer = media.addSourceBuffer(mime);
+      } catch (error) {
+        if (fallback || !mime.includes("hvc1")) throw new Error(`this TV can't play ${mime}`);
+        // No HEVC decoder here: reload asking the PC for H.264 instead.
+        failed = true;
+        reader.cancel().catch(() => {});
+        query.set("fallback", "h264");
+        location.search = query.toString();
+        return;
+      }
+      window.castPlayer = { media, buffer, mime };  // for debugging
       buffer.mode = "segments";
       buffer.addEventListener("updateend", pump);
       queue.push(head);
@@ -160,6 +187,13 @@ function fail(error) {
   info.textContent = `${error.message} — reconnecting…`;
   setTimeout(() => location.reload(), 1500);
 }
+
+// Tell the PC once which codecs this TV's player can decode (CAST_DEBUG=1).
+const can = (codecs) => window.MediaSource && MediaSource.isTypeSupported(`video/mp4; codecs="${codecs}"`);
+fetch("stats?" + new URLSearchParams({
+  caps: 1, h264: can("avc1.640028"), hevc_main: can("hvc1.1.6.L120.90"), hevc_main_high: can("hvc1.1.6.H120.90"),
+  hevc_main_4k: can("hvc1.1.6.L153.90"), hevc_main10: can("hvc1.2.4.L120.90"),
+}), { cache: "no-store" }).catch(() => {});
 
 run().catch(fail);
 </script>
