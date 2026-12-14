@@ -89,7 +89,6 @@ async function run() {
   video.src = URL.createObjectURL(media);
   await new Promise((resolve) => media.addEventListener("sourceopen", resolve, { once: true }));
 
-  const fallback = query.get("fallback") === "h264";
   const response = await fetch(fallback ? "screen.mp4?fallback=h264" : "screen.mp4", { cache: "no-store" });
   if (!response.ok) throw new Error(`stream: HTTP ${response.status}`);
   const reader = response.body.getReader();
@@ -126,12 +125,8 @@ async function run() {
         if (!MediaSource.isTypeSupported(mime)) throw new Error("unsupported");
         buffer = media.addSourceBuffer(mime);
       } catch (error) {
-        if (fallback || !mime.includes("hvc1")) throw new Error(`this TV can't play ${mime}`);
-        // No HEVC decoder here: reload asking the PC for H.264 instead.
-        failed = true;
+        if (!mime.includes("hvc1") || !switchToH264()) throw new Error(`this TV can't play ${mime}`);
         reader.cancel().catch(() => {});
-        query.set("fallback", "h264");
-        location.search = query.toString();
         return;
       }
       window.castPlayer = { media, buffer, mime };  // for debugging
@@ -179,6 +174,24 @@ setInterval(() => {
   });
   fetch("stats?" + report, { cache: "no-store" }).catch(() => {});
 }, 2000);
+
+// No working HEVC decoder here: reload asking the PC for H.264 instead.
+// False if this page already is the H.264 fallback.
+const fallback = query.get("fallback") === "h264";
+function switchToH264() {
+  if (fallback) return false;
+  failed = true;
+  query.set("fallback", "h264");
+  location.search = query.toString();
+  return true;
+}
+
+// Some TVs accept an HEVC buffer and only fail once frames are decoded.
+video.addEventListener("error", () => {
+  const mime = (window.castPlayer && window.castPlayer.mime) || "";
+  if (failed || (mime.includes("hvc1") && switchToH264())) return;
+  fail(new Error(`playback error ${video.error ? video.error.code : ""}`));
+});
 
 let failed = false;
 function fail(error) {

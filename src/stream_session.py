@@ -276,9 +276,11 @@ class StreamServer(http.server.ThreadingHTTPServer):
         self.page = page
         self.page_path = f"/{token}/".encode("ascii")
         self.commands = commands
-        # Web player on a TV that can't decode the main codec (HEVC): it asks
-        # for <stream>?fallback=h264 and gets these commands instead.
+        # H.264 commands used instead of the main (HEVC) ones when the web
+        # player asks for <stream>?fallback=h264 because the TV can't decode
+        # HEVC, or when the HEVC capture fails to start on this PC.
         self.fallback = fallback
+        self.use_fallback = False  # set once H.264 was needed; sticks for later requests
         self.lock = threading.Lock()
         self.emit_lock = threading.Lock()
         self.captures = {}  # handler -> Capture, oldest first
@@ -393,28 +395,46 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
             return
         if not self.authorize():
             return
-        commands = None
+        server = self.server
+        fallback = server.fallback
         query = urllib.parse.parse_qs(self.path.partition("?")[2])
-        if query.get("fallback") == ["h264"] and self.server.fallback:
-            commands = self.server.fallback
-            self.server.emit("notice The TV can't play HEVC; streaming H.264 instead.")
-        try:
-            capture, output = self.server.start_capture(self, commands)
-        except OSError as exc:
-            self.server.emit(f"error Could not start capture: {exc}")
-            self.send_error(502, "Could not start capture")
-            return
-        if capture is None:
-            self.send_error(503, "Server shutting down")
-            return
-        try:
+        if fallback and query.get("fallback") == ["h264"] and not server.use_fallback:
+            server.use_fallback = True
+            server.emit("notice The TV can't play HEVC; streaming H.264 instead.")
+        commands = fallback if fallback and server.use_fallback else server.commands
+        while True:
+            try:
+                capture, output = server.start_capture(self, commands)
+            except OSError as exc:
+                server.emit(f"error Could not start capture: {exc}")
+                self.send_error(502, "Could not start capture")
+                return
+            if capture is None:
+                self.send_error(503, "Server shutting down")
+                return
             # Wait for real data before answering, so a capture that dies at
             # startup becomes an HTTP error and a visible message, not a
             # silent empty 200 stream.
-            chunk = output.read1(16384)
+            try:
+                chunk = output.read1(16384)
+            except (ConnectionError, TimeoutError):
+                chunk = b""
+            if chunk or capture.evicted or server.closing:
+                break
+            if fallback and commands is not fallback:
+                # This PC couldn't encode HEVC (e.g. no hardware support):
+                # retry with H.264, and keep using it for later requests.
+                reason = capture.error_text()
+                server.finish_capture(self, capture)
+                server.use_fallback = True
+                server.emit(f"notice Couldn't encode HEVC on this PC ({reason}); "
+                            "streaming H.264 instead.")
+                commands = fallback
+                continue
+            server.emit(f"error Capture failed: {capture.error_text()}")
+            break
+        try:
             if not chunk:
-                if not (capture.evicted or self.server.closing):
-                    self.server.emit(f"error Capture failed: {capture.error_text()}")
                 self.send_error(502, "Capture failed")
                 return
             self.send_stream_headers()
@@ -525,11 +545,19 @@ def receiver_command(catt, receiver, *args, timeout=12):
 
 # ---------------------------------------------------------------- CLI
 
-# Default video codec, and the highest CBR bitrate (kbps) per codec that a
-# Google TV's web player decoded without dropping frames. HEVC gives more
-# quality per bit but costs the TV more to decode.
-DEFAULT_CODEC = "hevc"
+# The highest CBR bitrate (kbps) per codec that a Google TV's web player
+# decoded without dropping frames; HEVC costs the TV more to decode.
 CODEC_BITRATE = {"hevc": 13000, "h264": 16000}
+# "auto": HEVC with the web player, which falls back to H.264 by itself if
+# the TV can't decode it; H.264 with the stock player, which can't (many
+# older Chromecasts have no HEVC decoder).
+DEFAULT_CODEC = "auto"
+CODEC_CHOICES = ("auto", *CODEC_BITRATE)
+
+
+def resolve_codec(codec, web):
+    """The codec actually used for a cast."""
+    return ("hevc" if web else "h264") if codec == "auto" else codec
 
 # How long the TV may take to load the web player and show the first frames.
 WEB_START_TIMEOUT = 30
@@ -631,11 +659,12 @@ def run_cast(catt, receiver, name, mode, arguments, stream_type="live", web=Fals
     return status
 
 
-def video_settings(env):
+def video_settings(env, web=False):
     """(codec, bitrate kbps) for cast-screen from CAST_CODEC / CAST_BITRATE."""
     codec = (env.get("CAST_CODEC") or DEFAULT_CODEC).lower()
-    if codec not in CODEC_BITRATE:
-        raise RuntimeError("CAST_CODEC must be hevc or h264.")
+    if codec not in CODEC_CHOICES:
+        raise RuntimeError("CAST_CODEC must be auto, hevc or h264.")
+    codec = resolve_codec(codec, web)
     return codec, env.get("CAST_BITRATE") or str(CODEC_BITRATE[codec])
 
 
@@ -653,7 +682,7 @@ def cli_cast(mode, env=os.environ):
         monitor = env.get("CAST_MONITOR") or largest_monitor(list_monitors())
         if not monitor:
             raise RuntimeError("No monitor available (set CAST_MONITOR).")
-        codec, bitrate = video_settings(env)
+        codec, bitrate = video_settings(env, web)
         arguments = [monitor, port, env.get("CAST_AUDIO") or "default_output",
                      env.get("CAST_FPS") or "30", "--codec", codec, "--bitrate", bitrate]
         if env.get("CAST_RANGE"):
@@ -695,7 +724,8 @@ CLI_HELP = {
     "screen": ("cast-screen", "Cast a monitor + system audio to a Chromecast. Ctrl+C stops.",
                "environment: CAST_DEVICE (name or IP; default first device), CAST_MONITOR "
                "(default largest), CAST_AUDIO (default default_output), CAST_FPS=30, "
-               "CAST_CODEC=hevc (or h264), CAST_BITRATE=13000 for hevc / 16000 for h264 (kbps), CAST_PORT=0 (any free port), CAST_PLAYER=media "
+               "CAST_CODEC=auto (hevc with the web player, else h264; or hevc/h264), "
+               "CAST_BITRATE=13000 for hevc / 16000 for h264 (kbps), CAST_PORT=0 (any free port), CAST_PLAYER=media "
                "(or web: low-latency player), CAST_DEBUG=1 (print web player stats), CAST_RANGE=limited|full"),
     "audio": ("cast-audio", "Cast system audio to a Chromecast. Ctrl+C stops.",
               "environment: CAST_DEVICE (name or IP; default first device), CAST_AUDIO "

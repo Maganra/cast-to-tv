@@ -134,10 +134,16 @@ class GuiTests(unittest.TestCase):
 
     def test_codec_default_and_bitrate_follow(self):
         w = self.window()
-        self.assertEqual(w.adv_codec.currentData(), "hevc")
+        self.assertEqual(w.adv_codec.currentData(), "auto")
+        self.assertEqual(w._effective_codec(), "hevc")  # with the default web player
+        self.assertEqual(w.adv_bitrate.value(), 13000)
+        w.adv_player.setCurrentIndex(w.adv_player.findData("media"))
+        self.assertEqual(w._effective_codec(), "h264")  # stock player: no fallback
+        self.assertEqual(w.adv_bitrate.value(), 16000)  # that codec's default
+        w.adv_codec.setCurrentIndex(w.adv_codec.findData("hevc"))
         self.assertEqual(w.adv_bitrate.value(), 13000)
         w.adv_codec.setCurrentIndex(w.adv_codec.findData("h264"))
-        self.assertEqual(w.adv_bitrate.value(), 16000)  # that codec's default
+        self.assertEqual(w.adv_bitrate.value(), 16000)
         w.adv_bitrate.setValue(9000)                    # a custom value stays
         w.adv_codec.setCurrentIndex(w.adv_codec.findData("hevc"))
         self.assertEqual(w.adv_bitrate.value(), 9000)

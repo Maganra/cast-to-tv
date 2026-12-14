@@ -12,7 +12,8 @@
 # WORSE, not better.
 import argparse
 from pathlib import Path
-from stream_session import CODEC_BITRATE, DEFAULT_CODEC, add_stream_options, serve_stream
+from stream_session import (CODEC_BITRATE, CODEC_CHOICES, DEFAULT_CODEC, add_stream_options,
+                            resolve_codec, serve_stream)
 
 ap = argparse.ArgumentParser(description="Screen+audio -> live fMP4 HTTP stream")
 ap.add_argument("monitor")
@@ -34,12 +35,13 @@ ap.add_argument("--frag-ms", type=float, default=500, help="MP4 fragment duratio
 ap.add_argument("--tune", default="performance", choices=["performance", "quality"])
 ap.add_argument("--cr", default="limited", choices=["limited", "full"],
                 help="colour range (limited = 16-235, full = 0-255)")
-ap.add_argument("--codec", default=DEFAULT_CODEC, choices=sorted(CODEC_BITRATE),
+ap.add_argument("--codec", default=DEFAULT_CODEC, choices=CODEC_CHOICES,
                 help="video codec (hevc: better quality per bit, if the TV can play it)")
 ap.add_argument("--web", action="store_true",
                 help="also serve the low-latency web player page")
 add_stream_options(ap)
 args = ap.parse_args()
+args.codec = resolve_codec(args.codec, args.web)
 
 bitrate = args.bitrate_flag or args.bitrate or str(CODEC_BITRATE[args.codec])
 fragment_us = str(int(args.frag_ms * 1000))
@@ -75,8 +77,8 @@ def commands(codec, bitrate):
 
 
 fallback = None
-if args.web and args.codec != "h264":
-    # The web player asks for H.264 if the TV can't decode HEVC. Keep a custom
+if args.codec != "h264":
+    # H.264 for TVs (web player) or PCs that can't handle HEVC. Keep a custom
     # bitrate; move the HEVC default to the H.264 default.
     h264_bitrate = (str(CODEC_BITRATE["h264"]) if bitrate == str(CODEC_BITRATE[args.codec])
                     else bitrate)

@@ -45,8 +45,9 @@ makepkg -si                           # builds & installs this package
 - Launch **Cast to TV** from your app menu, or run `cast-to-tv`.
 - Pick a **target device**, **mode** (Screen+Audio / Audio only), **monitor**,
   and **audio output**, then **Start**. It remembers your last choices.
-- The **Advanced tab** exposes the encoder/stream knobs: video codec (HEVC or
-  H.264; switching moves the bitrate to that codec's default), bitrate & bitrate
+- The **Advanced tab** exposes the encoder/stream knobs: video codec (Auto,
+  HEVC or H.264; changing codec or player moves the bitrate to that codec's
+  default unless you set your own), bitrate & bitrate
   mode (CBR/QP/VBR), quality preset, keyframe interval, frame-rate mode,
   MP4 fragment duration, encoder tune, audio bitrate, and cast stream type
   (live/buffered), plus the TV player. Defaults are the lowest-stable-latency
@@ -77,7 +78,7 @@ Environment variables:
 | `CAST_DEVICE` | all | device name (exact, case-insensitive) or IP (first device found) |
 | `CAST_MONITOR` | cast-screen | monitor name, see `gpu-screen-recorder --list-monitors` (largest) |
 | `CAST_FPS` | cast-screen | frame rate (30) |
-| `CAST_CODEC` | cast-screen | `hevc` (default; sharper at the same bitrate) or `h264` (for TVs without HEVC) |
+| `CAST_CODEC` | cast-screen | `auto` (default: HEVC with the web player, H.264 with the stock player), `hevc` or `h264` |
 | `CAST_BITRATE` | cast-screen | video bitrate in kbps (13000 for HEVC, 16000 for H.264: the most a Google TV decoded without dropping frames) |
 | `CAST_AUDIO` | cast-screen, cast-audio | audio device: a gpu-screen-recorder id for cast-screen (`default_output`), a PulseAudio/PipeWire source for cast-audio (default output's monitor) |
 | `CAST_PORT` | cast-screen, cast-audio | stream port (0 = any free port) |
@@ -106,9 +107,13 @@ past 2.5 s. The stream is cut into one fragment per frame for it.
   (reconnecting, or muted if audio autoplay is blocked). Add `?debug=1` to the
   page URL to show the live buffer size, or run with `CAST_DEBUG=1` to print the
   TV's playback stats on the PC.
-- If the TV's browser can't decode HEVC, the page asks the PC for H.264 and
-  switches automatically within a few seconds (the app and `cast-screen` say
-  so). The stock player has no such check: on a TV without HEVC, choose H.264.
+- If the TV's browser can't decode HEVC (it says so up front, or fails on the
+  first frames), the page asks the PC for H.264 and switches automatically
+  within a few seconds; the app and `cast-screen` say so.
+- Codec **Auto** (the default) uses HEVC only with the web player. The stock
+  player can't detect a missing HEVC decoder (many older Chromecasts have
+  none), so Auto uses H.264 there; choose HEVC yourself if your TV plays it.
+- If this PC can't encode HEVC, either player gets H.264 automatically.
 - "Casting" is only reported once the TV's page shows decoded frames; if it
   hasn't within 30 s, the cast is stopped with an error.
 - DashCast is a third-party receiver app; if it fails, use the stock player.

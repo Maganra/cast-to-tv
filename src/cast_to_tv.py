@@ -15,7 +15,7 @@ import os, shutil, sys
 from PyQt6 import QtCore, QtWidgets
 
 from stream_session import (
-    CODEC_BITRATE, DEFAULT_CODEC, WEB_START_TIMEOUT, player_playing, cast_command, default_sink_monitor, find_catt, launch_stream, list_audio, list_monitors,
+    CODEC_BITRATE, DEFAULT_CODEC, WEB_START_TIMEOUT, resolve_codec, player_playing, cast_command, default_sink_monitor, find_catt, launch_stream, list_audio, list_monitors,
     local_ip_for, parse_scan, stop_stream,
 )
 
@@ -28,8 +28,9 @@ CATT_TIMEOUT_MS = 12000
 
 # Advanced settings: (QSettings key, default). Defaults = the proven lowest-latency config.
 ADV_DEFAULTS = {
-    "adv/codec": DEFAULT_CODEC, # hevc | h264
-    "adv/bitrate": CODEC_BITRATE[DEFAULT_CODEC],  # kbps, used in CBR mode
+    "adv/codec": DEFAULT_CODEC, # auto | hevc | h264
+    # kbps, used in CBR mode; the default codec with the default (web) player
+    "adv/bitrate": CODEC_BITRATE[resolve_codec(DEFAULT_CODEC, True)],
     "adv/bm": "cbr",            # cbr | qp | vbr
     "adv/quality": "very_high", # preset for qp/vbr modes
     "adv/keyint": 1.0,          # keyframe interval, seconds
@@ -40,8 +41,9 @@ ADV_DEFAULTS = {
     "adv/stream_type": "live",  # live | buffered
     "adv/player": "web",        # web (low-latency page, ~1 s) | media (stock receiver, ~2-3 s)
 }
-CODECS = [("hevc", "HEVC (H.265): sharper at the same bitrate"),
-          ("h264", "H.264: for TVs that can't play HEVC")]
+CODECS = [("auto", "Auto: HEVC with the web player, H.264 with the stock player"),
+          ("hevc", "HEVC (H.265): sharper at the same bitrate"),
+          ("h264", "H.264: plays on every Chromecast")]
 PLAYERS = [("media", "Stock media player (stable, ~2-3 s, can pause)"),
            ("web", "Web player (lower latency, ~1 s)")]
 
@@ -169,7 +171,10 @@ class CastApp(QtWidgets.QWidget):
             self.adv_codec.addItem(label, key)
         self.adv_codec.setToolTip(
             "HEVC needs less bitrate for the same picture but is harder for the TV "
-            "to decode. Switching codec moves the bitrate to that codec's default.")
+            "to decode, and older Chromecasts can't play it. The web player switches "
+            "to H.264 by itself if the TV can't; the stock player can't, so Auto uses "
+            "H.264 there. Changing codec or player moves the bitrate to that codec's "
+            "default unless you set your own.")
         self.adv_codec.currentIndexChanged.connect(self._codec_changed)
         form.addRow("Video codec:", self.adv_codec)
 
@@ -221,6 +226,7 @@ class CastApp(QtWidgets.QWidget):
             "playback near the live edge. Screen mode only; no Pause.")
         form.addRow("TV player:", self.adv_player)
         self.adv_player.currentIndexChanged.connect(self._player_changed)
+        self.adv_player.currentIndexChanged.connect(self._codec_changed)
 
         reset = QtWidgets.QPushButton("Reset to defaults")
         reset.clicked.connect(self._reset_advanced)
@@ -249,11 +255,16 @@ class CastApp(QtWidgets.QWidget):
         self.adv_frag.setEnabled(not web)         # web: one fragment per frame
         self.adv_stream.setEnabled(not web)       # web: no stock receiver
 
+    def _effective_codec(self):
+        """The codec a screen cast will use with the current choices."""
+        return resolve_codec(self.adv_codec.currentData(), self.adv_player.currentData() == "web")
+
     def _codec_changed(self, *_):
-        """Keep the bitrate at the new codec's default unless it was customised."""
-        codec = self.adv_codec.currentData()
-        if self.adv_bitrate.value() in CODEC_BITRATE.values() and codec in CODEC_BITRATE:
-            self.adv_bitrate.setValue(CODEC_BITRATE[codec])
+        """Keep the bitrate at the codec's default unless it was customised."""
+        if not hasattr(self, "adv_player"):
+            return  # still building the UI
+        if self.adv_bitrate.value() in CODEC_BITRATE.values():
+            self.adv_bitrate.setValue(CODEC_BITRATE[self._effective_codec()])
 
     def _bm_changed(self, bm=None):
         bm = bm or self.adv_bm.currentText()
@@ -313,15 +324,17 @@ class CastApp(QtWidgets.QWidget):
         return self.settings.value(key, ADV_DEFAULTS[key])
 
     def _load_advanced(self):
-        codec = self.adv_codec.findData(str(self._adv("adv/codec")))
-        self.adv_codec.blockSignals(True)   # keep the saved bitrate as it is
-        self.adv_codec.setCurrentIndex(max(codec, 0))
-        self.adv_codec.blockSignals(False)
+        # Set codec and player without the bitrate-follows-codec reaction, so
+        # the saved bitrate is kept as it is.
+        for combo, key in ((self.adv_codec, "adv/codec"), (self.adv_player, "adv/player")):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(combo.findData(str(self._adv(key))), 0))
+            combo.blockSignals(False)
         bitrate = int(self._adv("adv/bitrate"))
         if not self.settings.contains("adv/codec") and bitrate == CODEC_BITRATE["h264"]:
-            # Saved by a version that only had H.264: that default is too
-            # much for a TV decoding HEVC, so use the HEVC default.
-            bitrate = CODEC_BITRATE[self.adv_codec.currentData()]
+            # Saved by a version that only had H.264: use the default of the
+            # codec now in use (too much for a TV decoding HEVC otherwise).
+            bitrate = CODEC_BITRATE[self._effective_codec()]
         self.adv_bitrate.setValue(bitrate)
         self.adv_bm.setCurrentText(str(self._adv("adv/bm")))
         self.adv_quality.setCurrentText(str(self._adv("adv/quality")))
@@ -331,8 +344,7 @@ class CastApp(QtWidgets.QWidget):
         self.adv_tune.setCurrentText(str(self._adv("adv/tune")))
         self.adv_ab.setValue(int(self._adv("adv/ab")))
         self.adv_stream.setCurrentText(str(self._adv("adv/stream_type")))
-        i = self.adv_player.findData(str(self._adv("adv/player")))
-        self.adv_player.setCurrentIndex(max(i, 0))
+        self._player_changed()
         self._bm_changed()
 
     def _reset_advanced(self):
@@ -555,7 +567,7 @@ class CastApp(QtWidgets.QWidget):
             script, mode = SCREEN_SERVER, "screen"
             args = [
                 monitor, port, self.audio.currentData(), self.fps.currentText(),
-                "--codec", self.adv_codec.currentData(),
+                "--codec", self._effective_codec(),
                 "--bitrate", str(self.adv_bitrate.value()),
                 "--bm", self.adv_bm.currentText(),
                 "--quality", self.adv_quality.currentText(),
@@ -610,7 +622,8 @@ class CastApp(QtWidgets.QWidget):
                 self.web_timer.start()
                 self.status.setText(self.last_error or f"Opening the web player on {name}…")
                 return
-            self.status.setText(self.last_error or f"Casting {what} to {name}. (give it a few seconds)")
+            self.status.setText(self.last_error or " ".join(filter(None, (
+                f"Casting {what} to {name}. (give it a few seconds)", self.notice))))
 
         self._catt(ip, cast_command(url, self.adv_stream.currentText(), web), started)
 

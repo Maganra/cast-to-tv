@@ -210,6 +210,25 @@ class ServerTests(unittest.TestCase):
         _, response = self.request(server, path="/wrong/screen.mp4?fallback=h264")
         self.assertEqual(response.status, 404)
 
+    def test_h264_when_hevc_capture_fails(self):
+        no_hevc = [sys.executable, "-c", "import sys; sys.stderr.write('error: hevc encoding not supported\\n'); sys.exit(1)"]
+        server = ss.StreamServer("127.0.0.1", 0, "127.0.0.1", "tok", "screen", [no_hevc], fallback=[STREAM])
+        self.events = []
+        server.emit = self.events.append
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.stop_captures(), server.server_close()))
+        _, response = self.request(server, path="/tok/screen.mp4")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(10), b"x" * 10)  # served by the H.264 pipeline
+        response.close()
+        self.assertEqual(len(self.events), 1, self.events)
+        self.assertTrue(self.events[0].startswith("notice Couldn't encode HEVC"), self.events)
+        self.assertIn("hevc encoding not supported", self.events[0])
+        # Later requests (re-cast, resume) go straight to H.264, no new notice.
+        _, response = self.request(server, path="/tok/screen.mp4")
+        self.assertEqual(response.read(10), b"x" * 10)
+        self.assertEqual(len(self.events), 1)
+
     def test_fallback_request_without_fallback_gets_main_stream(self):
         server = self.start_server([STREAM])
         _, response = self.request(server, path="/tok/audio.mp3?fallback=h264")
@@ -218,8 +237,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_video_settings(self):
-        self.assertEqual(ss.video_settings({}), ("hevc", "13000"))
-        self.assertEqual(ss.video_settings({"CAST_CODEC": "H264"}), ("h264", "16000"))
+        # Auto: HEVC only with the web player, which can fall back to H.264.
+        self.assertEqual(ss.video_settings({}, web=True), ("hevc", "13000"))
+        self.assertEqual(ss.video_settings({}), ("h264", "16000"))
+        self.assertEqual(ss.video_settings({"CAST_CODEC": "HEVC"}), ("hevc", "13000"))
+        self.assertEqual(ss.video_settings({"CAST_CODEC": "h264"}, web=True), ("h264", "16000"))
         self.assertEqual(ss.video_settings({"CAST_CODEC": "hevc", "CAST_BITRATE": "9000"}), ("hevc", "9000"))
         with self.assertRaises(RuntimeError):
             ss.video_settings({"CAST_CODEC": "av1"})

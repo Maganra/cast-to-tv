@@ -3,7 +3,8 @@
 #   CAST_DEVICE   device name or IP          (default: first device found)
 #   CAST_MONITOR  e.g. DP-2                  (default: largest monitor)
 #   CAST_AUDIO    gpu-screen-recorder audio  (default: default_output)
-#   CAST_CODEC=hevc (or h264)  CAST_BITRATE=13000 hevc / 16000 h264 (kbps)
+#   CAST_CODEC=auto (hevc with CAST_PLAYER=web, else h264; or hevc/h264)
+#   CAST_BITRATE=13000 hevc / 16000 h264 (kbps)
 #   CAST_FPS=30  CAST_PORT=0 (0 = any free port)
 set -euo pipefail
 here="$(dirname "$(readlink -f "$0")")"
