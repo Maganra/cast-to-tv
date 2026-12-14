@@ -146,7 +146,7 @@ setInterval(() => {
   const lag = b.length ? b.end(b.length - 1) - video.currentTime : -1;
   const report = new URLSearchParams({
     lag_ms: Math.round(lag * 1000), ranges: b.length, ready: video.readyState,
-    paused: video.paused, stalls: stats.stalls, jumps: stats.jumps,
+    paused: video.paused, time: video.currentTime.toFixed(2), stalls: stats.stalls, jumps: stats.jumps,
     rate_changes: stats.rate, frames: q.totalVideoFrames, dropped: q.droppedVideoFrames,
     size: `${video.videoWidth}x${video.videoHeight}`, note,
   });

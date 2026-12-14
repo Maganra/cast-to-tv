@@ -29,7 +29,7 @@ elif cmd == "cast_site" and os.environ.get("FAKE_CATT_FETCH"):
     code = ("import sys, time, urllib.request\n"
             "urllib.request.urlopen(sys.argv[1], timeout=10).read()\n"
             "time.sleep(0.5)\n"
-            "urllib.request.urlopen(sys.argv[1] + 'stats?lag_ms=900&ready=4&frames=30', timeout=10).read()\n")
+            "urllib.request.urlopen(sys.argv[1] + 'stats?lag_ms=900&ready=4&paused=false&frames=30', timeout=10).read()\n")
     subprocess.Popen([sys.executable, "-c", code, args[-1]], start_new_session=True,
                      stderr=subprocess.DEVNULL)
 sys.exit(int(os.environ.get("FAKE_CATT_EXIT", "0")) if cmd == os.environ.get("FAKE_CATT_FAIL") else 0)

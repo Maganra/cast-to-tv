@@ -12,6 +12,10 @@ from unittest import mock
 _RUNTIME = tempfile.TemporaryDirectory()
 os.environ["XDG_RUNTIME_DIR"] = _RUNTIME.name
 
+
+def tearDownModule():
+    _RUNTIME.cleanup()
+
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS.parent / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

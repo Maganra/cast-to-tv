@@ -521,14 +521,22 @@ WEB_START_TIMEOUT = 30
 
 
 def player_playing(event):
-    """True if a web player report ("player lag_ms=...&frames=...") shows the
-    TV has decoded video, i.e. the cast really started."""
+    """True if a web player report ("player paused=false&frames=...") shows
+    the TV is playing: not paused, and it has decoded frames (or, where the
+    browser doesn't count frames, playback time has advanced). Merely having
+    enough data to play (readyState) is not proof."""
     if not event.startswith("player "):
         return False
     report = urllib.parse.parse_qs(event[7:])
-    value = lambda key: report.get(key, ["0"])[0]
-    return (value("frames").isdigit() and int(value("frames")) > 0) or (
-        value("ready").isdigit() and int(value("ready")) >= 3)
+    value = lambda key: report.get(key, [""])[0]
+    if value("paused") != "false":
+        return False
+    if value("frames").isdigit():
+        return int(value("frames")) > 0
+    try:
+        return float(value("time")) > 0
+    except ValueError:
+        return False
 
 
 def cast_command(url, stream_type="live", web=False):

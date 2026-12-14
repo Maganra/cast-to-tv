@@ -19,6 +19,10 @@ sys.path.insert(0, str(TESTS.parent / "src"))
 _RUNTIME = tempfile.TemporaryDirectory()
 os.environ["XDG_RUNTIME_DIR"] = _RUNTIME.name
 
+
+def tearDownModule():
+    _RUNTIME.cleanup()
+
 import stream_session as ss  # noqa: E402
 
 FAKE_SERVER = TESTS / "fake_server.py"
@@ -186,10 +190,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(self.events), 1)
 
     def test_player_playing(self):
-        self.assertTrue(ss.player_playing("player lag_ms=900&ready=4&frames=30"))
-        self.assertTrue(ss.player_playing("player ready=3&frames=undefined"))
+        self.assertTrue(ss.player_playing("player lag_ms=900&ready=4&paused=false&frames=30"))
+        # Browsers without frame counts: playback time must have advanced.
+        self.assertTrue(ss.player_playing("player ready=4&paused=false&frames=undefined&time=1.20"))
+        self.assertFalse(ss.player_playing("player ready=4&paused=false&frames=undefined&time=0.00"))
+        # Enough data buffered is not playing (paused, or no frames yet).
+        self.assertFalse(ss.player_playing("player ready=4&paused=true&frames=0"))
+        self.assertFalse(ss.player_playing("player ready=4&paused=true&frames=30"))
+        self.assertFalse(ss.player_playing("player ready=4&paused=false&frames=0"))
         self.assertFalse(ss.player_playing("player lag_ms=-1&ready=0&frames=0"))
-        self.assertFalse(ss.player_playing("error frames=30"))
+        self.assertFalse(ss.player_playing("error paused=false&frames=30"))
 
     def test_no_page_without_web_mode(self):
         server = self.start_server([STREAM])
@@ -353,12 +363,15 @@ class CliTests(unittest.TestCase):
 
     def test_web_cast_waits_for_playback(self):
         self.env["FAKE_CATT_FETCH"] = "1"
-        process = self.run_web_cast(10)
-        self.addCleanup(lambda: process.poll() is None and process.kill())
-        self.assertIn("Opening the web player", process.stdout.readline())
-        self.assertIn("Casting to Fake TV", process.stdout.readline())
-        process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(timeout=20), 0)
+        with self.run_web_cast(10) as process:
+            try:
+                self.assertIn("Opening the web player", process.stdout.readline())
+                self.assertIn("Casting to Fake TV", process.stdout.readline())
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=20), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
         self.assertEqual([c[2] for c in self.calls()], ["cast_site", "stop"])
 
     def test_web_cast_fails_if_tv_never_plays(self):
